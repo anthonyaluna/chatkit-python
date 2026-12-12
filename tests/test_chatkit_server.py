@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, AsyncIterator, Callable, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from helpers.mock_store import SQLiteStore
@@ -50,9 +51,16 @@ from chatkit.types import (
     LockedStatus,
     Page,
     ProgressUpdateEvent,
+    StructuredInputAnswerSubmission,
+    StructuredInputFreeform,
+    StructuredInputItem,
+    StructuredInputMultipleChoice,
+    StructuredInputMultipleChoiceOption,
+    StructuredInputSubmission,
     SyncCustomActionResponse,
     Thread,
     ThreadAddClientToolOutputParams,
+    ThreadAddStructuredInputParams,
     ThreadAddUserMessageParams,
     ThreadCreatedEvent,
     ThreadCreateParams,
@@ -69,6 +77,7 @@ from chatkit.types import (
     ThreadMetadata,
     ThreadRetryAfterItemParams,
     ThreadsAddClientToolOutputReq,
+    ThreadsAddStructuredInputReq,
     ThreadsAddUserMessageReq,
     ThreadsCreateReq,
     ThreadsCustomActionReq,
@@ -1070,6 +1079,322 @@ async def test_calls_action():
         assert events[1].update.widget == Card(children=[Text(value="Email sent!")])
 
 
+async def test_add_structured_input_replaces_item_with_custom_answer_and_resumes_response():
+    async def responder(
+        thread: ThreadMetadata,
+        input: UserMessageItem | None,
+        context: Any,
+    ) -> AsyncIterator[ThreadStreamEvent]:
+        if input is not None:
+            yield ThreadItemDoneEvent(
+                item=StructuredInputItem(
+                    id="si_1",
+                    thread_id=thread.id,
+                    created_at=datetime.now(),
+                    inputs=[
+                        StructuredInputMultipleChoice(
+                            id="subject",
+                            question="Which subject is this lesson for?",
+                            options=[
+                                StructuredInputMultipleChoiceOption(value="Math"),
+                                StructuredInputMultipleChoiceOption(value="Science"),
+                            ],
+                        ),
+                        StructuredInputFreeform(
+                            id="details",
+                            question="Anything else to know?",
+                        ),
+                    ],
+                )
+            )
+            return
+
+        yield ThreadItemDoneEvent(
+            item=AssistantMessageItem(
+                id="msg_after_structured_input",
+                content=[AssistantMessageContent(text="Thanks, continuing now.")],
+                created_at=datetime.now(),
+                thread_id=thread.id,
+            )
+        )
+
+    with make_server(responder) as server:
+        events = await server.process_streaming(
+            ThreadsCreateReq(
+                params=ThreadCreateParams(
+                    input=UserMessageInput(
+                        content=[UserMessageTextContent(text="Plan a lesson")],
+                        attachments=[],
+                        inference_options=InferenceOptions(),
+                    )
+                )
+            )
+        )
+        thread = next(
+            event.thread for event in events if isinstance(event, ThreadCreatedEvent)
+        )
+
+        events = await server.process_streaming(
+            ThreadsAddStructuredInputReq(
+                params=ThreadAddStructuredInputParams(
+                    thread_id=thread.id,
+                    item_id="si_1",
+                    input=StructuredInputSubmission(
+                        status="answered",
+                        answers={
+                            "subject": StructuredInputAnswerSubmission(
+                                values=["Private class"]
+                            ),
+                            "details": StructuredInputAnswerSubmission(
+                                values=["Please include group work."]
+                            ),
+                        },
+                    ),
+                )
+            )
+        )
+
+        replaced_event = next(
+            event for event in events if isinstance(event, ThreadItemReplacedEvent)
+        )
+        assert isinstance(replaced_event.item, StructuredInputItem)
+        assert replaced_event.item.status == "answered"
+        assert replaced_event.item.inputs[0].answer is not None
+        assert replaced_event.item.inputs[0].answer.values == ["Private class"]
+        assert replaced_event.item.inputs[1].answer is not None
+        assert replaced_event.item.inputs[1].answer.values == [
+            "Please include group work."
+        ]
+
+        persisted_item = await server.store.load_item(
+            thread.id,
+            "si_1",
+            DEFAULT_CONTEXT,
+        )
+        assert persisted_item == replaced_event.item
+        assert any(
+            isinstance(event, ThreadItemDoneEvent)
+            and isinstance(event.item, AssistantMessageItem)
+            and event.item.id == "msg_after_structured_input"
+            for event in events
+        )
+
+
+async def test_add_structured_input_treats_omitted_answers_as_skipped():
+    async def responder(
+        thread: ThreadMetadata,
+        input: UserMessageItem | None,
+        context: Any,
+    ) -> AsyncIterator[ThreadStreamEvent]:
+        if input is not None:
+            yield ThreadItemDoneEvent(
+                item=StructuredInputItem(
+                    id="si_1",
+                    thread_id=thread.id,
+                    created_at=datetime.now(),
+                    inputs=[
+                        StructuredInputMultipleChoice(
+                            id="subject",
+                            question="Which subject is this lesson for?",
+                            options=[
+                                StructuredInputMultipleChoiceOption(value="Math"),
+                                StructuredInputMultipleChoiceOption(value="Science"),
+                            ],
+                        ),
+                        StructuredInputFreeform(
+                            id="details",
+                            question="Anything else to know?",
+                        ),
+                    ],
+                )
+            )
+
+    with make_server(responder) as server:
+        events = await server.process_streaming(
+            ThreadsCreateReq(
+                params=ThreadCreateParams(
+                    input=UserMessageInput(
+                        content=[UserMessageTextContent(text="Plan a lesson")],
+                        attachments=[],
+                        inference_options=InferenceOptions(),
+                    )
+                )
+            )
+        )
+        thread = next(
+            event.thread for event in events if isinstance(event, ThreadCreatedEvent)
+        )
+
+        events = await server.process_streaming(
+            ThreadsAddStructuredInputReq(
+                params=ThreadAddStructuredInputParams(
+                    thread_id=thread.id,
+                    item_id="si_1",
+                    input=StructuredInputSubmission(
+                        status="answered",
+                        answers={
+                            "subject": StructuredInputAnswerSubmission(
+                                values=["Math"]
+                            ),
+                        },
+                    ),
+                )
+            )
+        )
+
+        replaced_event = next(
+            event for event in events if isinstance(event, ThreadItemReplacedEvent)
+        )
+        assert isinstance(replaced_event.item, StructuredInputItem)
+        subject_answer = replaced_event.item.inputs[0].answer
+        assert subject_answer is not None
+        assert subject_answer.values == ["Math"]
+        details_answer = replaced_event.item.inputs[1].answer
+        assert details_answer is not None
+        assert details_answer.skipped
+
+
+async def test_add_structured_input_ignores_unknown_answer_ids():
+    async def responder(
+        thread: ThreadMetadata,
+        input: UserMessageItem | None,
+        context: Any,
+    ) -> AsyncIterator[ThreadStreamEvent]:
+        if input is not None:
+            yield ThreadItemDoneEvent(
+                item=StructuredInputItem(
+                    id="si_1",
+                    thread_id=thread.id,
+                    created_at=datetime.now(),
+                    inputs=[
+                        StructuredInputFreeform(
+                            id="details",
+                            question="Anything else to know?",
+                        ),
+                    ],
+                )
+            )
+
+    with make_server(responder) as server:
+        events = await server.process_streaming(
+            ThreadsCreateReq(
+                params=ThreadCreateParams(
+                    input=UserMessageInput(
+                        content=[UserMessageTextContent(text="Plan a lesson")],
+                        attachments=[],
+                        inference_options=InferenceOptions(),
+                    )
+                )
+            )
+        )
+        thread = next(
+            event.thread for event in events if isinstance(event, ThreadCreatedEvent)
+        )
+
+        events = await server.process_streaming(
+            ThreadsAddStructuredInputReq(
+                params=ThreadAddStructuredInputParams(
+                    thread_id=thread.id,
+                    item_id="si_1",
+                    input=StructuredInputSubmission(
+                        status="answered",
+                        answers={
+                            "details": StructuredInputAnswerSubmission(
+                                values=["Please include group work."]
+                            ),
+                            "unknown": StructuredInputAnswerSubmission(
+                                values=["ignored"]
+                            ),
+                        },
+                    ),
+                )
+            )
+        )
+
+        replaced_event = next(
+            event for event in events if isinstance(event, ThreadItemReplacedEvent)
+        )
+        assert isinstance(replaced_event.item, StructuredInputItem)
+        answer = replaced_event.item.inputs[0].answer
+        assert answer is not None
+        assert answer.values == ["Please include group work."]
+
+
+async def test_add_structured_input_truncates_extra_single_choice_values():
+    async def responder(
+        thread: ThreadMetadata,
+        input: UserMessageItem | None,
+        context: Any,
+    ) -> AsyncIterator[ThreadStreamEvent]:
+        yield ThreadItemDoneEvent(
+            item=StructuredInputItem(
+                id="si_1",
+                thread_id=thread.id,
+                created_at=datetime.now(),
+                inputs=[
+                    StructuredInputMultipleChoice(
+                        id="subject",
+                        question="Which subject is this lesson for?",
+                        options=[
+                            StructuredInputMultipleChoiceOption(value="Math"),
+                            StructuredInputMultipleChoiceOption(value="Science"),
+                        ],
+                    ),
+                ],
+            )
+        )
+
+    with make_server(responder) as server:
+        events = await server.process_streaming(
+            ThreadsCreateReq(
+                params=ThreadCreateParams(
+                    input=UserMessageInput(
+                        content=[UserMessageTextContent(text="Plan a lesson")],
+                        attachments=[],
+                        inference_options=InferenceOptions(),
+                    )
+                )
+            )
+        )
+        thread = next(
+            event.thread for event in events if isinstance(event, ThreadCreatedEvent)
+        )
+
+        events = await server.process_streaming(
+            ThreadsAddStructuredInputReq(
+                params=ThreadAddStructuredInputParams(
+                    thread_id=thread.id,
+                    item_id="si_1",
+                    input=StructuredInputSubmission(
+                        status="answered",
+                        answers={
+                            "subject": StructuredInputAnswerSubmission(
+                                values=["Math", "Science"],
+                            ),
+                        },
+                    ),
+                )
+            )
+        )
+
+        replaced_event = next(
+            event for event in events if isinstance(event, ThreadItemReplacedEvent)
+        )
+        assert isinstance(replaced_event.item, StructuredInputItem)
+        answer = replaced_event.item.inputs[0].answer
+        assert answer is not None
+        assert answer.values == ["Math"]
+
+        persisted_item = await server.store.load_item(
+            thread.id,
+            "si_1",
+            DEFAULT_CONTEXT,
+        )
+        assert isinstance(persisted_item, StructuredInputItem)
+        assert persisted_item.status == "answered"
+        assert persisted_item.inputs[0].answer == answer
+
+
 async def test_calls_action_sync():
     sync_actions = []
 
@@ -1461,16 +1786,124 @@ async def test_create_file_without_filestore():
             )
 
 
+def delete_request(attachment_id: str) -> AttachmentsDeleteReq:
+    return AttachmentsDeleteReq(
+        params=AttachmentDeleteParams(attachment_id=attachment_id)
+    )
+
+
 async def test_delete_file():
-    store = InMemoryFileStore()
-    store.files["test-file-id"] = {"id": "test-file-id"}
-    with make_server(file_store=store) as server:
-        await server.process_non_streaming(
-            AttachmentsDeleteReq(
-                params=AttachmentDeleteParams(attachment_id="test-file-id")
-            )
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = await files.create_attachment(
+            AttachmentCreateParams(name="file.txt", size=1, mime_type="text/plain"),
+            DEFAULT_CONTEXT,
         )
-        assert store.files == {}
+        await server.store.save_attachment(attachment, DEFAULT_CONTEXT)
+
+        result = await server.process_non_streaming(delete_request(attachment.id))
+
+        assert result.json == b"{}"
+        assert files.files == {}
+        with pytest.raises(NotFoundError):
+            await server.store.load_attachment(attachment.id, DEFAULT_CONTEXT)
+
+
+async def test_delete_uses_stored_id_for_both_deletes(monkeypatch):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = FileAttachment(
+            id="canonical", name="file.txt", mime_type="text/plain"
+        )
+        load = AsyncMock(return_value=attachment)
+        delete_bytes = AsyncMock()
+        delete_metadata = AsyncMock()
+        monkeypatch.setattr(server.store, "load_attachment", load)
+        monkeypatch.setattr(files, "delete_attachment", delete_bytes)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+
+        await server.process_non_streaming(delete_request("alias"))
+
+        load.assert_awaited_once_with("alias", DEFAULT_CONTEXT)
+        delete_bytes.assert_awaited_once_with(attachment.id, context=DEFAULT_CONTEXT)
+        delete_metadata.assert_awaited_once_with(attachment.id, context=DEFAULT_CONTEXT)
+
+
+@pytest.mark.parametrize(
+    "case", ["foreign", "missing_metadata", "lookup_error", "storage_error"]
+)
+async def test_failed_delete_preserves_attachment(monkeypatch, case):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = await files.create_attachment(
+            AttachmentCreateParams(name="file.txt", size=1, mime_type="text/plain"),
+            DEFAULT_CONTEXT,
+        )
+        if case != "missing_metadata":
+            await server.store.save_attachment(attachment, DEFAULT_CONTEXT)
+        caller = (
+            RequestContext(user_id="other") if case == "foreign" else DEFAULT_CONTEXT
+        )
+        delete_bytes = AsyncMock(wraps=files.delete_attachment)
+        delete_metadata = AsyncMock(wraps=server.store.delete_attachment)
+        monkeypatch.setattr(files, "delete_attachment", delete_bytes)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+        if case == "lookup_error":
+            monkeypatch.setattr(
+                server.store, "load_attachment", AsyncMock(side_effect=OSError)
+            )
+        if case == "storage_error":
+            delete_bytes.side_effect = OSError
+
+        error = OSError if case in ("lookup_error", "storage_error") else NotFoundError
+        with pytest.raises(error):
+            await server.process_non_streaming(delete_request(attachment.id), caller)
+
+        if case == "storage_error":
+            delete_bytes.assert_awaited_once_with(attachment.id, context=caller)
+        else:
+            delete_bytes.assert_not_awaited()
+        delete_metadata.assert_not_awaited()
+        assert files.files == {attachment.id: attachment}
+        if case not in ("missing_metadata", "lookup_error"):
+            assert (
+                await server.store.load_attachment(attachment.id, DEFAULT_CONTEXT)
+                == attachment
+            )
+
+
+@pytest.mark.parametrize("raw_id", ["../other.txt", "/other.txt", "..%2Fother.txt"])
+async def test_unregistered_paths_never_reach_storage(monkeypatch, raw_id):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        delete_bytes = AsyncMock()
+        delete_metadata = AsyncMock()
+        monkeypatch.setattr(files, "delete_attachment", delete_bytes)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+        with pytest.raises(NotFoundError):
+            await server.process_non_streaming(delete_request(raw_id))
+        delete_bytes.assert_not_awaited()
+        delete_metadata.assert_not_awaited()
+
+
+async def test_storage_can_reject_delete_for_a_reader(monkeypatch):
+    files = InMemoryFileStore()
+    with make_server(file_store=files) as server:
+        attachment = await files.create_attachment(
+            AttachmentCreateParams(name="file.txt", size=1, mime_type="text/plain"),
+            DEFAULT_CONTEXT,
+        )
+        await server.store.save_attachment(attachment, DEFAULT_CONTEXT)
+        # The caller can read the record, but the existing byte store denies deletion.
+        deny = AsyncMock(side_effect=NotFoundError)
+        delete_metadata = AsyncMock()
+        monkeypatch.setattr(files, "delete_attachment", deny)
+        monkeypatch.setattr(server.store, "delete_attachment", delete_metadata)
+        with pytest.raises(NotFoundError):
+            await server.process_non_streaming(delete_request(attachment.id))
+        deny.assert_awaited_once_with(attachment.id, context=DEFAULT_CONTEXT)
+        delete_metadata.assert_not_awaited()
+        assert files.files == {attachment.id: attachment}
 
 
 async def test_delete_file_without_filestore():
